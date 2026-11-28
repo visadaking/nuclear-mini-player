@@ -8247,6 +8247,16 @@ opacity: .55;
 display: none;
 }
 
+#nuke-mp-panel.nuke-mp-fullscreen.nuke-mp-no-glow {
+  background:
+  linear-gradient(
+    180deg,
+    rgba(24,24,28,.995),
+    rgba(10,10,13,.995) 55%,
+    rgba(7,7,9,.995)
+  );
+}
+
 #nuke-mp-panel.nuke-mp-no-background {
 background:
 linear-gradient(
@@ -8286,16 +8296,27 @@ border-radius: 0;
 box-shadow: none;
 
 background:
+radial-gradient(
+  ellipse 80% 60% at 50% 0%,
+  color-mix(in srgb, var(--nuke-mp-accent) 18%, transparent),
+  transparent 70%
+),
 linear-gradient(
   180deg,
-  rgba(24,24,28,.995),
-  rgba(10,10,13,.995) 55%,
-  rgba(7,7,9,.995)
+  rgba(18,18,22,.58),
+  rgba(10,10,13,.74) 55%,
+  rgba(7,7,9,.84)
 );
 }
 
 #nuke-mp-panel.nuke-mp-fullscreen::before {
-  display: none;
+  inset: -60px;
+  filter:
+  blur(56px)
+  brightness(.34)
+  saturate(1.35);
+  opacity: .72;
+  transform: scale(1.08);
 }
 
 #nuke-mp-panel.nuke-mp-fullscreen .nuke-mp-header {
