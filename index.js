@@ -1,5 +1,5 @@
 /*
- * Nuclear Mini Player v1.9.3
+ * Nuclear Mini Player v1.9.4
  */
 
 // settings

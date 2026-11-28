@@ -42,7 +42,9 @@ resizable and draggable interface (it stays where you put it)
 ```
 
 -------------------------------------------------------------
-version 1.9.3 as of 28/11/2026
+version 1.9.4 as of 28/11/2026
+
+1.9.4 - Nuclear lyrics provider integration, selectable main/fallback lyrics providers, LRCLIB cooldown, volume slider + detached volume sync, GPL-3.0 license
 
 1.9.3 - Nuclear Mobile handoff support, settings for P2P peer/PIN, and release/audit fixes
 
