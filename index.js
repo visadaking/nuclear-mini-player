@@ -15,7 +15,9 @@ const SETTINGS_IDS = {
   FONT_SIZE: "mp_font_size",
   LANGUAGE: "mp_language",
   NUCLEAR_MOBILE_PEER: "mp_nuclear_mobile_peer",
-  NUCLEAR_MOBILE_PIN: "mp_nuclear_mobile_pin"
+  NUCLEAR_MOBILE_PIN: "mp_nuclear_mobile_pin",
+  LYRICS_MAIN_PROVIDER: "mp_lyrics_main_provider",
+  LYRICS_FALLBACK_PROVIDER: "mp_lyrics_fallback_provider"
 };
 
 const DEFAULT_SETTINGS = {
@@ -29,7 +31,9 @@ const DEFAULT_SETTINGS = {
   fontSize: 16,
   language: "en",
   nuclearMobilePeer: "",
-  nuclearMobilePin: "424242"
+  nuclearMobilePin: "424242",
+  lyricsMainProvider: "nuclear",
+  lyricsFallbackProvider: "lrclib"
 };
 
 const LANGUAGE_OPTIONS = [
@@ -303,6 +307,41 @@ const PROVIDER_ORDER = [
 "kugou",
 "genius",
 "ovh"
+];
+
+const LYRICS_PROVIDER_OPTIONS = [
+  {
+    value: "nuclear",
+    label: "Nuclear providers (other plugins)"
+  },
+  {
+    value: "lrclib",
+    label: "LRCLIB"
+  },
+  {
+    value: "netease",
+    label: "Netease"
+  },
+  {
+    value: "kugou",
+    label: "Kugou"
+  },
+  {
+    value: "genius",
+    label: "Genius"
+  },
+  {
+    value: "ovh",
+    label: "Lyrics.ovh"
+  }
+];
+
+const LYRICS_FALLBACK_PROVIDER_OPTIONS = [
+  {
+    value: "none",
+    label: "None"
+  },
+  ...LYRICS_PROVIDER_OPTIONS
 ];
 
 // state
@@ -1574,58 +1613,23 @@ async function loadLyrics(track, force = false) {
 
   let selected = null;
   let firstPlain = null;
-  let skipProviders = false;
+
+  const mainProvider =
+  state.settings.lyricsMainProvider || DEFAULT_SETTINGS.lyricsMainProvider;
+  const fallbackProvider =
+  state.settings.lyricsFallbackProvider || DEFAULT_SETTINGS.lyricsFallbackProvider;
+
+  const orderedProviders = [];
+  for (const id of [mainProvider, fallbackProvider, "nuclear", ...PROVIDER_ORDER]) {
+    if (!id || id === "none" || orderedProviders.includes(id)) {
+      continue;
+    }
+
+    orderedProviders.push(id);
+  }
 
   try {
-    const hostResult = await fetchHostLyrics(track, controller.signal);
-
-    if (
-      requestId !== state.lyrics.requestId ||
-      controller.signal.aborted
-    ) {
-      return;
-    }
-
-    if (hostResult?.instrumental) {
-      state.lyrics.controller = null;
-      state.lyrics.loading = false;
-      state.lyrics.error = false;
-      state.lyrics.raw = "";
-      state.lyrics.source = hostResult.source || "Nuclear";
-      state.lyrics.synced = false;
-      state.lyrics.lines = [];
-
-      renderLyrics();
-      return;
-    }
-
-    if (hostResult?.text) {
-      const hostHasSynced = Boolean(
-        hostResult.synced &&
-        parseLrc(hostResult.text).some(
-          (line) => line.time >= 0
-        )
-      );
-
-      selected = {
-        source: hostResult.source || "Nuclear",
-        text: hostResult.text,
-        synced: hostHasSynced
-      };
-
-      if (!hostHasSynced) {
-        firstPlain = selected;
-      }
-
-      if (
-        (state.settings.preferSynced && hostHasSynced) ||
-        (!state.settings.preferSynced && hostResult.text)
-      ) {
-        skipProviders = true;
-      }
-    }
-
-    for (const provider of (skipProviders ? [] : PROVIDER_ORDER)) {
+    for (const provider of orderedProviders) {
       if (
         controller.signal.aborted ||
         requestId !== state.lyrics.requestId
@@ -1634,12 +1638,54 @@ async function loadLyrics(track, force = false) {
       }
 
       try {
-        const result =
-        await fetchLyricsProvider(
-          provider,
-          target,
-          controller.signal
-        );
+        let result = null;
+
+        if (provider === "nuclear") {
+          const hostResult = await fetchHostLyrics(track, controller.signal);
+
+          if (
+            requestId !== state.lyrics.requestId ||
+            controller.signal.aborted
+          ) {
+            return;
+          }
+
+          if (hostResult?.instrumental) {
+            state.lyrics.controller = null;
+            state.lyrics.loading = false;
+            state.lyrics.error = false;
+            state.lyrics.raw = "";
+            state.lyrics.source = hostResult.source || "Nuclear";
+            state.lyrics.synced = false;
+            state.lyrics.lines = [];
+
+            renderLyrics();
+            return;
+          }
+
+          if (hostResult?.text) {
+            const hostHasSynced = Boolean(
+              hostResult.synced &&
+              parseLrc(hostResult.text).some(
+                (line) => line.time >= 0
+              )
+            );
+
+            result = {
+              source: hostResult.source || "Nuclear",
+              synced: hostHasSynced ? hostResult.text : "",
+              plain: hostHasSynced
+              ? stripLrcTimestamps(hostResult.text)
+              : hostResult.text
+            };
+          }
+        } else {
+          result = await fetchLyricsProvider(
+            provider,
+            target,
+            controller.signal
+          );
+        }
 
         if (!result) {
           continue;
@@ -1853,6 +1899,34 @@ async function registerSettings() {
     },
 
     {
+      id: SETTINGS_IDS.LYRICS_MAIN_PROVIDER,
+      title: "Main lyrics provider",
+      description:
+      "Primary source for lyrics. Nuclear uses installed lyrics plugins/providers.",
+      category: "Lyrics",
+      kind: "enum",
+      options: LYRICS_PROVIDER_OPTIONS,
+      default: "nuclear",
+        widget: {
+          type: "select"
+        }
+    },
+
+    {
+      id: SETTINGS_IDS.LYRICS_FALLBACK_PROVIDER,
+      title: "Fallback lyrics provider",
+      description:
+      "Used when the main provider does not return usable lyrics.",
+      category: "Lyrics",
+      kind: "enum",
+      options: LYRICS_FALLBACK_PROVIDER_OPTIONS,
+      default: "lrclib",
+        widget: {
+          type: "select"
+        }
+    },
+
+    {
       id: SETTINGS_IDS.THEME_SYNC,
       title: "Sync theme accent",
       description:
@@ -2043,6 +2117,34 @@ async function loadSettings() {
       DEFAULT_SETTINGS.nuclearMobilePin
     ) || DEFAULT_SETTINGS.nuclearMobilePin
   ).trim() || DEFAULT_SETTINGS.nuclearMobilePin;
+
+  const allowedMainProviders =
+  new Set(LYRICS_PROVIDER_OPTIONS.map((option) => option.value));
+
+  const allowedFallbackProviders =
+  new Set(LYRICS_FALLBACK_PROVIDER_OPTIONS.map((option) => option.value));
+
+  const mainProvider =
+  await getSetting(
+    SETTINGS_IDS.LYRICS_MAIN_PROVIDER,
+    DEFAULT_SETTINGS.lyricsMainProvider
+  );
+
+  state.settings.lyricsMainProvider =
+  allowedMainProviders.has(mainProvider)
+  ? mainProvider
+  : DEFAULT_SETTINGS.lyricsMainProvider;
+
+  const fallbackProvider =
+  await getSetting(
+    SETTINGS_IDS.LYRICS_FALLBACK_PROVIDER,
+    DEFAULT_SETTINGS.lyricsFallbackProvider
+  );
+
+  state.settings.lyricsFallbackProvider =
+  allowedFallbackProviders.has(fallbackProvider)
+  ? fallbackProvider
+  : DEFAULT_SETTINGS.lyricsFallbackProvider;
 }
 
 function subscribeSetting(id, callback) {
@@ -2191,6 +2293,48 @@ function setupSettingSubscriptions() {
     SETTINGS_IDS.NUCLEAR_MOBILE_PIN,
     (value) => {
       state.settings.nuclearMobilePin = String(value || "").trim() || DEFAULT_SETTINGS.nuclearMobilePin;
+    }
+  );
+
+  subscribeSetting(
+    SETTINGS_IDS.LYRICS_MAIN_PROVIDER,
+    (value) => {
+      const allowed =
+      new Set(LYRICS_PROVIDER_OPTIONS.map((option) => option.value));
+
+      if (!allowed.has(value)) {
+        return;
+      }
+
+      const changed =
+      state.settings.lyricsMainProvider !== value;
+
+      state.settings.lyricsMainProvider = value;
+
+      if (changed && state.track) {
+        loadLyrics(state.track, true);
+      }
+    }
+  );
+
+  subscribeSetting(
+    SETTINGS_IDS.LYRICS_FALLBACK_PROVIDER,
+    (value) => {
+      const allowed =
+      new Set(LYRICS_FALLBACK_PROVIDER_OPTIONS.map((option) => option.value));
+
+      if (!allowed.has(value)) {
+        return;
+      }
+
+      const changed =
+      state.settings.lyricsFallbackProvider !== value;
+
+      state.settings.lyricsFallbackProvider = value;
+
+      if (changed && state.track) {
+        loadLyrics(state.track, true);
+      }
     }
   );
 }
