@@ -14,6 +14,7 @@ const SETTINGS_IDS = {
   THEME_SYNC: "mp_theme_sync",
   FONT_SIZE: "mp_font_size",
   LANGUAGE: "mp_language",
+  NUCLEAR_MOBILE_ENABLED: "mp_nuclear_mobile_enabled",
   NUCLEAR_MOBILE_PEER: "mp_nuclear_mobile_peer",
   NUCLEAR_MOBILE_PIN: "mp_nuclear_mobile_pin",
   LYRICS_MAIN_PROVIDER: "mp_lyrics_main_provider",
@@ -30,6 +31,7 @@ const DEFAULT_SETTINGS = {
   themeSync: true,
   fontSize: 16,
   language: "en",
+  nuclearMobileEnabled: true,
   nuclearMobilePeer: "",
   nuclearMobilePin: "424242",
   lyricsMainProvider: "nuclear",
@@ -360,6 +362,12 @@ const state = {
     requestId: 0
   },
 
+  ambience: {
+    url: "",
+    colors: [],
+    requestId: 0
+  },
+
   playback: {
     status: "stopped",
     seek: 0,
@@ -398,6 +406,7 @@ const state = {
   hidden: false,
 
   lastVolume: 0.8,
+  audioVolumeBoundEl: null,
 
   accent: "#1ed760",
 
@@ -555,6 +564,7 @@ class BoundedCache {
 
 const artworkCache = new BoundedCache(100);
 const lyricsCache = new BoundedCache(80);
+const ambienceColorCache = new BoundedCache(60);
 
 let lrclibCooldownUntil = 0;
 let lrclibFailures = 0;
@@ -835,9 +845,8 @@ async function fetchJson(url, options = {}) {
   try {
     // Nuclear's Tauri HTTP bridge rejects the AbortSignal option,
     // so strip it for host fetches (stale-request guards still apply).
-    const response = api?.Http?.fetch
-    ? await api.Http.fetch(url, (({ signal, ...rest }) => rest)(options))
-    : await Promise.reject(new Error("api.Http.fetch is unavailable"));
+    const { signal: _signal, ...rest } = options;
+    const response = await api.Http.fetch(url, rest);
 
     if (!response.ok) {
       return null;
@@ -894,6 +903,256 @@ async function resolveArtwork(track) {
   return artwork || "";
 }
 
+function rgbToHsl(r, g, b) {
+  r /= 255;
+  g /= 255;
+  b /= 255;
+
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+
+  if (max === min) {
+    return { h: 0, s: 0, l };
+  }
+
+  const d = max - min;
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+
+  let h = 0;
+
+  switch (max) {
+    case r:
+      h = (g - b) / d + (g < b ? 6 : 0);
+      break;
+    case g:
+      h = (b - r) / d + 2;
+      break;
+    default:
+      h = (r - g) / d + 4;
+      break;
+  }
+
+  return {
+    h: h * 60,
+    s,
+    l
+  };
+}
+
+async function extractArtworkColors(url) {
+  if (!url) {
+    return [];
+  }
+
+  const cached = ambienceColorCache.get(url);
+
+  if (cached) {
+    return cached;
+  }
+
+  try {
+    const image = await new Promise((resolve, reject) => {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.decoding = "async";
+      img.onload = () => resolve(img);
+      img.onerror = reject;
+      img.src = url;
+    });
+
+    const size = 24;
+    const canvas = document.createElement("canvas");
+    canvas.width = size;
+    canvas.height = size;
+
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+
+    if (!context) {
+      return [];
+    }
+
+    context.drawImage(image, 0, 0, size, size);
+
+    const { data } = context.getImageData(0, 0, size, size);
+    const buckets = new Map();
+
+    for (let i = 0; i < data.length; i += 4) {
+      const alpha = data[i + 3];
+
+      if (alpha < 200) {
+        continue;
+      }
+
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      const { h, s, l } = rgbToHsl(r, g, b);
+
+      if (s < 0.18 || l < 0.12 || l > 0.88) {
+        continue;
+      }
+
+      const hueBucket = Math.floor(h / 30) * 30;
+      const lightBucket = l < 0.45 ? "d" : l > 0.7 ? "l" : "m";
+      const key = `${hueBucket}:${lightBucket}`;
+      const existing = buckets.get(key) || {
+        count: 0,
+        r: 0,
+        g: 0,
+        b: 0,
+        s: 0,
+        l: 0
+      };
+
+      existing.count += 1;
+      existing.r += r;
+      existing.g += g;
+      existing.b += b;
+      existing.s += s;
+      existing.l += l;
+      buckets.set(key, existing);
+    }
+
+    const colors = [...buckets.values()]
+    .sort((a, b) => (b.count * b.s) - (a.count * a.s))
+    .slice(0, 4)
+    .map((bucket) => {
+      const r = Math.round(bucket.r / bucket.count);
+      const g = Math.round(bucket.g / bucket.count);
+      const b = Math.round(bucket.b / bucket.count);
+      return `rgb(${r}, ${g}, ${b})`;
+    });
+
+    const result = colors.length ? colors : [];
+    ambienceColorCache.set(url, result);
+    return result;
+  } catch (error) {
+    ambienceColorCache.set(url, []);
+    return [];
+  }
+}
+
+function renderAmbience(colors) {
+  const container = document.getElementById("nuke-mp-ambience");
+
+  if (!container) {
+    return;
+  }
+
+  try {
+    if (!state.settings.ambientGlow) {
+      container.style.backgroundImage = "";
+      container.replaceChildren();
+      return;
+    }
+
+    const palette = colors.length
+    ? colors
+    : (state.artwork.url ? [state.accent || "#1ed760", "rgba(255,255,255,.18)"] : []);
+
+    if (!palette.length) {
+      container.style.backgroundImage = "";
+      container.replaceChildren();
+      return;
+    }
+
+    const width = 256;
+    const height = 144;
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+
+    const context = canvas.getContext("2d");
+
+    if (!context) {
+      return;
+    }
+
+    context.clearRect(0, 0, width, height);
+
+    const blobs = [
+      { x: 0.18, y: 0.22, r: 0.46, a: 0.72 },
+      { x: 0.78, y: 0.28, r: 0.38, a: 0.62 },
+      { x: 0.32, y: 0.76, r: 0.42, a: 0.58 },
+      { x: 0.74, y: 0.72, r: 0.34, a: 0.5 }
+    ];
+
+    blobs.forEach((blob, index) => {
+      const color = palette[index % palette.length];
+      const radius = blob.r * Math.max(width, height);
+      const gradient = context.createRadialGradient(
+        blob.x * width,
+        blob.y * height,
+        radius * 0.05,
+        blob.x * width,
+        blob.y * height,
+        radius
+      );
+
+      gradient.addColorStop(0, color);
+      gradient.addColorStop(1, "rgba(0,0,0,0)");
+      context.globalAlpha = blob.a;
+      context.fillStyle = gradient;
+      context.beginPath();
+      context.arc(blob.x * width, blob.y * height, radius, 0, Math.PI * 2);
+      context.fill();
+    });
+
+    context.globalAlpha = 1;
+    container.replaceChildren();
+
+    let dataUrl = "";
+    try {
+      dataUrl = canvas.toDataURL("image/png");
+    } catch (_) {
+      dataUrl = "";
+    }
+
+    container.style.backgroundImage = dataUrl ? `url(${dataUrl})` : "";
+    container.style.backgroundSize = "cover";
+    container.style.backgroundPosition = "center";
+  } catch (error) {
+    log("ambience render failed", error);
+  }
+}
+
+async function updateAmbience(artworkUrl) {
+  const container = document.getElementById("nuke-mp-ambience");
+
+  if (!container) {
+    return;
+  }
+
+  const requestId = ++state.ambience.requestId;
+
+  if (!state.settings.ambientGlow || !artworkUrl) {
+    state.ambience.url = "";
+    state.ambience.colors = [];
+    renderAmbience([]);
+    return;
+  }
+
+  if (state.ambience.url === artworkUrl && state.ambience.colors.length) {
+    renderAmbience(state.ambience.colors);
+    return;
+  }
+
+  const colors = await extractArtworkColors(artworkUrl);
+
+  if (requestId !== state.ambience.requestId) {
+    return;
+  }
+
+  if (state.artwork.url !== artworkUrl) {
+    return;
+  }
+
+  state.ambience.url = artworkUrl;
+  state.ambience.colors = colors;
+  renderAmbience(colors);
+}
+
 async function updateArtwork(track) {
   const requestId = ++state.artwork.requestId;
   const artwork = await resolveArtwork(track);
@@ -923,6 +1182,7 @@ async function updateArtwork(track) {
   }
 
   updateBackgroundArtwork();
+  void updateAmbience(artwork);
   updateMediaSession();
   syncDetachedPlayer();
 }
@@ -934,6 +1194,7 @@ function updateBackgroundArtwork() {
 
   if (
     state.settings.ambientGlow &&
+    state.settings.showBgColor &&
     state.artwork.url
   ) {
     panel.style.setProperty(
@@ -1320,9 +1581,7 @@ async function fetchLyricsProvider(
       let results = null;
 
       try {
-        const response = api?.Http?.fetch
-        ? await api.Http.fetch(url)
-        : await fetch(url, { signal });
+        const response = await api.Http.fetch(url);
 
         if (response.status === 429 || response.status >= 500) {
           lrclibFailures++;
@@ -1903,7 +2162,7 @@ async function registerSettings() {
       title: "Main lyrics provider",
       description:
       "Primary source for lyrics. Nuclear uses installed lyrics plugins/providers.",
-      category: "Lyrics",
+      category: "Mini Player",
       kind: "enum",
       options: LYRICS_PROVIDER_OPTIONS,
       default: "nuclear",
@@ -1917,7 +2176,7 @@ async function registerSettings() {
       title: "Fallback lyrics provider",
       description:
       "Used when the main provider does not return usable lyrics.",
-      category: "Lyrics",
+      category: "Mini Player",
       kind: "enum",
       options: LYRICS_FALLBACK_PROVIDER_OPTIONS,
       default: "lrclib",
@@ -1973,6 +2232,19 @@ async function registerSettings() {
       default: "en",
         widget: {
           type: "select"
+        }
+    },
+
+    {
+      id: SETTINGS_IDS.NUCLEAR_MOBILE_ENABLED,
+      title: "Enable Nuclear Mobile handoff",
+      description:
+      "Show the Nuclear Mobile button and allow sending the current queue/track.",
+      category: "Mini Player",
+      kind: "boolean",
+      default: true,
+        widget: {
+          type: "toggle"
         }
     },
 
@@ -2101,6 +2373,14 @@ async function loadSettings() {
   TEXT[language]
   ? language
   : DEFAULT_SETTINGS.language;
+
+  state.settings.nuclearMobileEnabled =
+  Boolean(
+    await getSetting(
+      SETTINGS_IDS.NUCLEAR_MOBILE_ENABLED,
+      DEFAULT_SETTINGS.nuclearMobileEnabled
+    )
+  );
 
   state.settings.nuclearMobilePeer =
   String(
@@ -2283,6 +2563,14 @@ function setupSettingSubscriptions() {
   );
 
   subscribeSetting(
+    SETTINGS_IDS.NUCLEAR_MOBILE_ENABLED,
+    (value) => {
+      state.settings.nuclearMobileEnabled = Boolean(value);
+      applySettings();
+    }
+  );
+
+  subscribeSetting(
     SETTINGS_IDS.NUCLEAR_MOBILE_PEER,
     (value) => {
       state.settings.nuclearMobilePeer = String(value || "").trim();
@@ -2381,7 +2669,18 @@ function applySettings() {
     !state.settings.showQueue;
   }
 
+  const mobileHandoffButton =
+  document.getElementById(
+    "nuke-mp-mobile-handoff-button"
+  );
+
+  if (mobileHandoffButton) {
+    mobileHandoffButton.hidden =
+    !state.settings.nuclearMobileEnabled;
+  }
+
   updateBackgroundArtwork();
+  void updateAmbience(state.artwork.url);
 }
 
 // player
@@ -2552,6 +2851,14 @@ function buildPlayer() {
     "aria-label",
     "Nuclear Mini Player"
   );
+
+  const ambience = createElement(
+    "div",
+    "nuke-mp-ambience"
+  );
+
+  ambience.id = "nuke-mp-ambience";
+  ambience.setAttribute("aria-hidden", "true");
 
   const header = createElement(
     "div",
@@ -2866,6 +3173,7 @@ function buildPlayer() {
                                     buildLyricsPanel();
 
                                     panel.append(
+                                      ambience,
                                       header,
                                       body,
                                       footer,
@@ -3042,12 +3350,20 @@ function bindPlayerEvents() {
     toggleMute
   );
 
-  document
-  .getElementById(
+  const volumeSliderEl =
+  document.getElementById(
     "nuke-mp-volume-slider"
-  )
-  ?.addEventListener(
+  );
+
+  volumeSliderEl?.addEventListener(
     "input",
+    (event) => {
+      setVolume(event.target?.value, { lightweight: true });
+    }
+  );
+
+  volumeSliderEl?.addEventListener(
+    "change",
     (event) => {
       setVolume(event.target?.value);
     }
@@ -3494,6 +3810,30 @@ function updatePlaybackUI() {
   const audio =
   getAudioElement();
 
+  if (audio && state.audioVolumeBoundEl !== audio) {
+    if (state.audioVolumeBoundEl && state.audioVolumeHandler) {
+      try {
+        state.audioVolumeBoundEl.removeEventListener(
+          "volumechange",
+          state.audioVolumeHandler
+        );
+      } catch (_) {}
+    }
+
+    state.audioVolumeHandler = () => {
+      updatePlaybackUI();
+    };
+
+    state.audioVolumeBoundEl = audio;
+
+    try {
+      audio.addEventListener(
+        "volumechange",
+        state.audioVolumeHandler
+      );
+    } catch (_) {}
+  }
+
   const muted =
   Boolean(
     audio?.muted ||
@@ -3527,7 +3867,7 @@ function updatePlaybackUI() {
     "nuke-mp-volume-slider"
   );
 
-  if (volumeSlider) {
+  if (volumeSlider && !volumeSyncTimer) {
     const effectiveVolume = muted ? 0 : clamp(Number(audio?.volume), 0, 1);
     const sliderValue = String(Number.isFinite(effectiveVolume) ? effectiveVolume : 0);
 
@@ -3995,6 +4335,10 @@ async function restartCurrentItem() {
 }
 
 async function sendToNuclearMobile() {
+  if (!state.settings.nuclearMobileEnabled) {
+    return;
+  }
+
   const peer = String(state.settings.nuclearMobilePeer || "").trim();
   const pin = String(state.settings.nuclearMobilePin || "").trim() || "424242";
   if (!peer) {
@@ -4293,7 +4637,9 @@ function toggleMute() {
   updatePlaybackUI();
 }
 
-function setVolume(value) {
+let volumeSyncTimer = null;
+
+function setVolume(value, options = {}) {
   const audio = getAudioElement();
 
   if (!audio) {
@@ -4313,6 +4659,49 @@ function setVolume(value) {
     state.lastVolume = next;
   } else {
     audio.muted = true;
+  }
+
+  if (options.lightweight) {
+    const volume =
+    document.getElementById(
+      "nuke-mp-volume-button"
+    );
+
+    const muted = Boolean(audio.muted || audio.volume === 0);
+
+    if (volume && state.ui.muted !== muted) {
+      state.ui.muted = muted;
+      volume.innerHTML = muted ? ICONS.mute : ICONS.volume;
+      const label = muted ? text("unmute") : text("mute");
+      volume.setAttribute("aria-label", label);
+      volume.title = label;
+    }
+
+    const volumeSlider =
+    document.getElementById(
+      "nuke-mp-volume-slider"
+    );
+
+    if (volumeSlider) {
+      const pct = `${(next * 100).toFixed(2)}%`;
+      volumeSlider.style.setProperty("--nuke-mp-volume-progress", pct);
+    }
+
+    if (volumeSyncTimer) {
+      clearTimeout(volumeSyncTimer);
+    }
+
+    volumeSyncTimer = setTimeout(() => {
+      volumeSyncTimer = null;
+      updatePlaybackUI();
+    }, 120);
+
+    return;
+  }
+
+  if (volumeSyncTimer) {
+    clearTimeout(volumeSyncTimer);
+    volumeSyncTimer = null;
   }
 
   updatePlaybackUI();
@@ -8105,16 +8494,7 @@ function startPlaybackAnimation() {
 
     updateProgressUI();
     updateActiveLyric();
-
-    // the detached window needs a smooth clock, not a 60fps message storm
-    if (
-      now - lastDetachedSync >=
-      100
-    ) {
-      lastDetachedSync = now;
-
-      syncDetachedPlayer();
-    }
+    updatePlaybackUI();
 
     state.animationFrame =
     requestAnimationFrame(
@@ -8247,6 +8627,26 @@ opacity: .55;
 display: none;
 }
 
+#nuke-mp-panel.nuke-mp-no-glow .nuke-mp-ambience {
+display: none;
+}
+
+.nuke-mp-ambience {
+position: absolute;
+inset: 0;
+z-index: 0;
+pointer-events: none;
+overflow: hidden;
+}
+
+#nuke-mp-panel > .nuke-mp-header,
+#nuke-mp-panel > .nuke-mp-body,
+#nuke-mp-panel > .nuke-mp-footer,
+#nuke-mp-panel > .nuke-mp-lyrics-panel {
+position: relative;
+z-index: 1;
+}
+
 #nuke-mp-panel.nuke-mp-fullscreen.nuke-mp-no-glow {
   background:
   linear-gradient(
@@ -8310,13 +8710,12 @@ linear-gradient(
 }
 
 #nuke-mp-panel.nuke-mp-fullscreen::before {
-  inset: -60px;
+  inset: -40px;
   filter:
-  blur(56px)
-  brightness(.34)
-  saturate(1.35);
-  opacity: .72;
-  transform: scale(1.08);
+  blur(34px)
+  brightness(.28)
+  saturate(1.15);
+  opacity: .38;
 }
 
 #nuke-mp-panel.nuke-mp-fullscreen .nuke-mp-header {
