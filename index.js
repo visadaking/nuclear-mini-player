@@ -2820,6 +2820,19 @@ function buildPlayer() {
                               volume.id =
                               "nuke-mp-volume-button";
 
+                              const volumeSlider = createElement(
+                                "input",
+                                "nuke-mp-volume-slider"
+                              );
+
+                              volumeSlider.type = "range";
+                              volumeSlider.id = "nuke-mp-volume-slider";
+                              volumeSlider.min = "0";
+                              volumeSlider.max = "1";
+                              volumeSlider.step = "0.01";
+                              volumeSlider.value = String(state.lastVolume || 0.8);
+                              volumeSlider.setAttribute("aria-label", "Volume");
+
                                 const lyrics = createButton(
                                   "nuke-mp-icon-button",
                                   text("lyrics"),
@@ -2838,7 +2851,7 @@ function buildPlayer() {
                                   queue.id =
                                   "nuke-mp-queue-button";
 
-                                    footerLeft.append(volume);
+                                    footerLeft.append(volume, volumeSlider);
                                     footerRight.append(
                                       lyrics,
                                       queue
@@ -3027,6 +3040,17 @@ function bindPlayerEvents() {
   ?.addEventListener(
     "click",
     toggleMute
+  );
+
+  document
+  .getElementById(
+    "nuke-mp-volume-slider"
+  )
+  ?.addEventListener(
+    "input",
+    (event) => {
+      setVolume(event.target?.value);
+    }
   );
 
   document
@@ -3498,6 +3522,23 @@ function updatePlaybackUI() {
     : text("mute");
   }
 
+  const volumeSlider =
+  document.getElementById(
+    "nuke-mp-volume-slider"
+  );
+
+  if (volumeSlider) {
+    const effectiveVolume = muted ? 0 : clamp(Number(audio?.volume), 0, 1);
+    const sliderValue = String(Number.isFinite(effectiveVolume) ? effectiveVolume : 0);
+
+    if (volumeSlider.value !== sliderValue) {
+      volumeSlider.value = sliderValue;
+    }
+
+    const pct = `${(Number(sliderValue) * 100).toFixed(2)}%`;
+    volumeSlider.style.setProperty("--nuke-mp-volume-progress", pct);
+  }
+
   // lockscreen and media keys read this; staying silent makes
   // Windows show the wrong play state
   if ("mediaSession" in navigator) {
@@ -3596,6 +3637,8 @@ function updateProgressUI() {
       progress
     );
   }
+
+  syncDetachedPlayer();
 }
 
 function renderInterfaceText() {
@@ -4246,6 +4289,31 @@ function toggleMute() {
   audio.volume || 0.8;
 
   audio.muted = true;
+
+  updatePlaybackUI();
+}
+
+function setVolume(value) {
+  const audio = getAudioElement();
+
+  if (!audio) {
+    return;
+  }
+
+  const next = clamp(Number(value), 0, 1);
+
+  if (!Number.isFinite(next)) {
+    return;
+  }
+
+  audio.volume = next;
+
+  if (next > 0) {
+    audio.muted = false;
+    state.lastVolume = next;
+  } else {
+    audio.muted = true;
+  }
 
   updatePlaybackUI();
 }
@@ -6209,7 +6277,7 @@ function detachedWindowHtml() {
     padding: 16px;
     display: grid;
     grid-template-columns: 72px minmax(0, 1fr);
-    grid-template-rows: auto auto auto;
+    grid-template-rows: auto auto auto auto;
     gap: 12px;
     border: 0;
     border-radius: 0;
@@ -6327,6 +6395,24 @@ function detachedWindowHtml() {
     gap: 22px;
   }
 
+  .volume-row {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .volume-row button {
+    width: 30px;
+    height: 30px;
+    flex: 0 0 auto;
+  }
+
+  .volume-row input[type="range"] {
+    flex: 1;
+    min-width: 0;
+  }
+
   button {
     width: 34px;
     height: 34px;
@@ -6395,6 +6481,11 @@ function detachedWindowHtml() {
   <button id="next" aria-label="Next"></button>
   <button id="queue" aria-label="Queue"></button>
   </div>
+
+  <div class="volume-row">
+  <button id="volume-button" aria-label="Mute"></button>
+  <input id="volume" type="range" min="0" max="1" value="0.8" step="0.01" aria-label="Volume">
+  </div>
   </div>
 
   <script>
@@ -6412,7 +6503,13 @@ function detachedWindowHtml() {
     '<svg viewBox="0 0 24 24"><path d="m6 5 9 7-9 7V5Z"/><path d="M19 5v14"/></svg>',
 
     queue:
-    '<svg viewBox="0 0 24 24"><path d="M8 6h13"/><path d="M8 12h13"/><path d="M8 18h13"/><path d="M3 6h.01"/><path d="M3 12h.01"/><path d="M3 18h.01"/></svg>'
+    '<svg viewBox="0 0 24 24"><path d="M8 6h13"/><path d="M8 12h13"/><path d="M8 18h13"/><path d="M3 6h.01"/><path d="M3 12h.01"/><path d="M3 18h.01"/></svg>',
+
+    volume:
+    '<svg viewBox="0 0 24 24"><path d="M3 10v4h4l5 4V6l-5 4H3Z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19 6a9 9 0 0 1 0 12"/></svg>',
+
+    mute:
+    '<svg viewBox="0 0 24 24"><path d="M3 10v4h4l5 4V6l-5 4H3Z"/><path d="m17 9 4 4"/><path d="m21 9-4 4"/></svg>'
   };
 
   const channel =
@@ -6442,6 +6539,14 @@ function detachedWindowHtml() {
 
   const play =
   document.getElementById("play");
+
+  const volumeButton =
+  document.getElementById("volume-button");
+
+  const volumeSlider =
+  document.getElementById("volume");
+
+  let volumeSeeking = false;
 
   function formatTime(seconds) {
     if (!Number.isFinite(seconds) || seconds < 0) {
@@ -6522,6 +6627,30 @@ function detachedWindowHtml() {
   ).addEventListener(
     "click",
     () => send("queue")
+  );
+
+  volumeButton.innerHTML =
+  ICONS.volume;
+
+  volumeButton.addEventListener(
+    "click",
+    () => send("mute")
+  );
+
+  volumeSlider.addEventListener(
+    "input",
+    () => {
+      volumeSeeking = true;
+      send("volume", Number(volumeSlider.value));
+    }
+  );
+
+  volumeSlider.addEventListener(
+    "change",
+    () => {
+      volumeSeeking = false;
+      send("volume", Number(volumeSlider.value));
+    }
   );
 
   seek.addEventListener(
@@ -6671,6 +6800,31 @@ function detachedWindowHtml() {
         }
       }
 
+      if (
+        Number.isFinite(
+          data.volume
+        )
+      ) {
+        const value =
+        String(
+          Math.max(0, Math.min(1, data.volume))
+        );
+
+        if (
+          !volumeSeeking &&
+          volumeSlider.value !== value
+        ) {
+          volumeSlider.value = value;
+        }
+      }
+
+      if (typeof data.muted === "boolean") {
+        volumeButton.innerHTML =
+        data.muted
+        ? ICONS.mute
+        : ICONS.volume;
+      }
+
       const status =
       data.status === "playing"
       ? "playing"
@@ -6712,6 +6866,14 @@ function detachedWindowHtml() {
 }
 
 function getDetachedState() {
+  const audio = getAudioElement();
+  const volume = clamp(
+    Number(audio?.volume),
+    0,
+    1
+  );
+  const muted = Boolean(audio?.muted || volume === 0);
+
   return {
     title:
     state.track?.displayTitle ||
@@ -6736,7 +6898,10 @@ function getDetachedState() {
     state.playback.status,
 
     accent:
-    state.accent
+    state.accent,
+
+    volume: Number.isFinite(volume) ? volume : (state.lastVolume || 0.8),
+    muted
   };
 }
 
@@ -6886,6 +7051,14 @@ async function handleDetachedCommand(
       try {
         window.focus();
       } catch (_) {}
+      break;
+
+    case "mute":
+      toggleMute();
+      break;
+
+    case "volume":
+      setVolume(Number(event.data.value));
       break;
   }
 }
@@ -8416,6 +8589,44 @@ linear-gradient(
 .nuke-mp-footer-left,
 .nuke-mp-footer-right {
   gap: 2px;
+}
+
+.nuke-mp-volume-slider {
+  width: 78px;
+  height: 3px;
+  margin: 0 4px;
+  appearance: none;
+  -webkit-appearance: none;
+  border: 0;
+  border-radius: 999px;
+  outline: none;
+  cursor: pointer;
+  background:
+    linear-gradient(
+      to right,
+      var(--nuke-mp-accent) 0%,
+      var(--nuke-mp-accent) var(--nuke-mp-volume-progress, 80%),
+      rgba(255,255,255,.2) var(--nuke-mp-volume-progress, 80%),
+      rgba(255,255,255,.2) 100%
+    );
+}
+
+.nuke-mp-volume-slider::-webkit-slider-thumb {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 10px;
+  height: 10px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--nuke-mp-accent);
+}
+
+.nuke-mp-volume-slider::-moz-range-thumb {
+  width: 10px;
+  height: 10px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--nuke-mp-accent);
 }
 
 .nuke-mp-icon-button,
