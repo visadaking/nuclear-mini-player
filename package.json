@@ -9,6 +9,9 @@
     "categories": [
       "lyrics",
       "other"
+    ],
+    "permissions": [
+      "network"
     ]
   }
 }

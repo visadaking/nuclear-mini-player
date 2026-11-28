@@ -517,6 +517,9 @@ class BoundedCache {
 const artworkCache = new BoundedCache(100);
 const lyricsCache = new BoundedCache(80);
 
+let lrclibCooldownUntil = 0;
+let lrclibFailures = 0;
+
 // metadata
 
 function cleanMetadataForLookup(value) {
@@ -1117,6 +1120,139 @@ function decodeBase64Utf8(value) {
   return new TextDecoder().decode(bytes);
 }
 
+async function fetchHostLyrics(track, signal) {
+  if (!api?.Lyrics?.getLyricsForTrack) {
+    return null;
+  }
+
+  try {
+    const attributed = await api.Lyrics.getLyricsForTrack(track.raw || track);
+
+    if (signal?.aborted) {
+      return null;
+    }
+
+    if (!Array.isArray(attributed)) {
+      return null;
+    }
+
+    let instrumental = false;
+    let firstPlain = null;
+
+    for (const entry of attributed) {
+      const lyr = entry?.lyrics;
+
+      if (!lyr) {
+        continue;
+      }
+
+      if (lyr.type === "instrumental") {
+        instrumental = true;
+        continue;
+      }
+
+      if (lyr.type === "lineSynced" || lyr.type === "wordSynced") {
+        const sections = Array.isArray(lyr.sections) ? lyr.sections : [];
+
+        const lines = sections
+        .flatMap((section) =>
+          Array.isArray(section?.lines) ? section.lines : []
+        )
+        .map((line) => {
+          const startMs = Number(line?.startMs);
+          const time = startMs / 1000;
+          const text = Array.isArray(line?.segments)
+          ? line.segments
+          .map((segment) => segment?.text ?? "")
+          .join("")
+          .trim()
+          : safeString(line?.text);
+
+          return {
+            time,
+            text
+          };
+        })
+        .filter(
+          (line) =>
+          Number.isFinite(line.time) &&
+          line.time >= 0 &&
+          line.text
+        )
+        .sort((a, b) => a.time - b.time);
+
+        if (lines.length) {
+          const lrcText = lines
+          .map((line) => {
+            const minutes = Math.floor(line.time / 60);
+            const seconds = Math.floor(line.time % 60);
+            const centiseconds = Math.floor(
+              (line.time % 1) * 100
+            );
+
+            return `[${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${String(centiseconds).padStart(2, "0")}] ${line.text}`;
+          })
+          .join("\n");
+
+          return {
+            source: entry?.source || "Nuclear",
+            text: lrcText,
+            synced: true,
+            instrumental: false
+          };
+        }
+      }
+
+      if (!firstPlain && (lyr.type === "plain" || lyr.type === "unsynced")) {
+        const sections = Array.isArray(lyr.sections) ? lyr.sections : [];
+
+        const plain = sections
+        .flatMap((section) =>
+          Array.isArray(section?.lines) ? section.lines : []
+        )
+        .map((line) =>
+          Array.isArray(line?.segments)
+          ? line.segments
+          .map((segment) => segment?.text ?? "")
+          .join("")
+          .trim()
+          : safeString(line?.text)
+        )
+        .filter(Boolean)
+        .join("\n")
+        .trim();
+
+        if (plain) {
+          firstPlain = {
+            source: entry?.source || "Nuclear",
+            text: plain,
+            synced: false,
+            instrumental: false
+          };
+        }
+      }
+    }
+
+    if (instrumental) {
+      return {
+        source: "Nuclear",
+        text: "",
+        synced: false,
+        instrumental: true
+      };
+    }
+
+    return firstPlain;
+  } catch (error) {
+    if (error?.name === "AbortError" || signal?.aborted) {
+      throw error;
+    }
+
+    log("host lyrics lookup failed", error);
+    return null;
+  }
+}
+
 async function fetchLyricsProvider(
   provider,
   target,
@@ -1125,6 +1261,10 @@ async function fetchLyricsProvider(
   const { artist, title } = target;
 
   if (provider === "lrclib") {
+    if (Date.now() < lrclibCooldownUntil) {
+      return null;
+    }
+
     // exact lookups miss most YouTube uploads; search and pick instead
     const searches = [
       { track_name: title, artist_name: artist },
@@ -1135,10 +1275,39 @@ async function fetchLyricsProvider(
     let best = null;
 
     for (const query of searches) {
-      const results = await fetchJson(
-        `https://lrclib.net/api/search?${new URLSearchParams(query).toString()}`,
-        { signal }
-      );
+      const url =
+      `https://lrclib.net/api/search?${new URLSearchParams(query).toString()}`;
+
+      let results = null;
+
+      try {
+        const response = api?.Http?.fetch
+        ? await api.Http.fetch(url)
+        : await fetch(url, { signal });
+
+        if (response.status === 429 || response.status >= 500) {
+          lrclibFailures++;
+          lrclibCooldownUntil =
+          Date.now() +
+          Math.min(
+            10 * 60 * 1000,
+            15000 * Math.pow(2, lrclibFailures - 1)
+          );
+
+          return null;
+        }
+
+        if (response.ok) {
+          lrclibFailures = 0;
+          results = await response.json();
+        }
+      } catch (error) {
+        if (error?.name === "AbortError" || signal?.aborted) {
+          throw error;
+        }
+
+        log("LRCLIB request failed", url, error);
+      }
 
       if (Array.isArray(results)) {
         results.forEach((result) => {
@@ -1405,9 +1574,58 @@ async function loadLyrics(track, force = false) {
 
   let selected = null;
   let firstPlain = null;
+  let skipProviders = false;
 
   try {
-    for (const provider of PROVIDER_ORDER) {
+    const hostResult = await fetchHostLyrics(track, controller.signal);
+
+    if (
+      requestId !== state.lyrics.requestId ||
+      controller.signal.aborted
+    ) {
+      return;
+    }
+
+    if (hostResult?.instrumental) {
+      state.lyrics.controller = null;
+      state.lyrics.loading = false;
+      state.lyrics.error = false;
+      state.lyrics.raw = "";
+      state.lyrics.source = hostResult.source || "Nuclear";
+      state.lyrics.synced = false;
+      state.lyrics.lines = [];
+
+      renderLyrics();
+      return;
+    }
+
+    if (hostResult?.text) {
+      const hostHasSynced = Boolean(
+        hostResult.synced &&
+        parseLrc(hostResult.text).some(
+          (line) => line.time >= 0
+        )
+      );
+
+      selected = {
+        source: hostResult.source || "Nuclear",
+        text: hostResult.text,
+        synced: hostHasSynced
+      };
+
+      if (!hostHasSynced) {
+        firstPlain = selected;
+      }
+
+      if (
+        (state.settings.preferSynced && hostHasSynced) ||
+        (!state.settings.preferSynced && hostResult.text)
+      ) {
+        skipProviders = true;
+      }
+    }
+
+    for (const provider of (skipProviders ? [] : PROVIDER_ORDER)) {
       if (
         controller.signal.aborted ||
         requestId !== state.lyrics.requestId
