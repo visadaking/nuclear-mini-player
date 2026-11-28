@@ -3,6 +3,7 @@
   "version": "1.9.3",
   "description": "A floating and detachable mini player for Nuclear with synced lyrics, queue and playlist access, theme sync, and resilient host-API integration.",
   "author": "visa",
+  "license": "GPL-3.0-only",
   "main": "index.js",
   "nuclear": {
     "displayName": "miniplayer",
