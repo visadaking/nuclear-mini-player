@@ -4,6 +4,7 @@ Nuclear Lyrics? goodbye, it is time to welcome Nuclear Mini Player.
 
 it is a small floating player for Nuclear, and now it can pop out of the app entirely with the detached player.
 
+originally made by visa1337/visadaking
 
 Nuclear Mini Player features - 
 
